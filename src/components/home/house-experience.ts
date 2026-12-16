@@ -167,9 +167,16 @@ export async function startHouse() {
   let exploring = false,
     yaw = 0,
     pitch = 0,
-    turn = 0;
+    viewYaw = 0,
+    viewPitch = 0,
+    turn = 0,
+    wantsExplore = true;
+  const touches = new Map<number, { x: number; y: number }>();
+  let pinch: { distance: number; zoom: number } | null = null;
+  let zoomTarget = 1;
   const held = new Set<string>();
   const joystick = new THREE.Vector2();
+  const walkSpeed = new THREE.Vector2();
   let explorationReturn: { position: THREE.Vector3; target: THREE.Vector3 } | null = null;
   const exploreToggle = document.querySelector<HTMLButtonElement>("[data-explore-toggle]");
   const resetButton = document.querySelector<HTMLButtonElement>("[data-explore-reset]");
@@ -179,8 +186,11 @@ export async function startHouse() {
   const stopInput = () => {
     held.clear();
     joystick.set(0, 0);
+    walkSpeed.set(0, 0);
     turn = 0;
     dragging = false;
+    touches.clear();
+    pinch = null;
     if (joystickKnob) joystickKnob.style.transform = "translate(-50%, -50%)";
   };
   const reduce = () =>
@@ -238,6 +248,7 @@ export async function startHouse() {
         : "Walk with WASD or the touch joystick. Drag to look.";
     }
     if (reduce() && exploring) setExploring(false);
+    if (!reduce() && wantsExplore && currentRoom && !exploring) setExploring(true, false);
     if (reduce()) {
       wantedLook.set(0, 0);
       look.set(0, 0);
@@ -316,6 +327,7 @@ export async function startHouse() {
     }
     const entry = !currentRoom && !!id;
     currentRoom = id;
+    zoomTarget = 1;
     focused = "";
     host!.dataset.houseState = id ? "inside" : "outside";
     host!.dataset.room = id || "outside";
@@ -349,11 +361,21 @@ export async function startHouse() {
         `${String(Object.keys(rooms).indexOf(id) + 1).padStart(2, "0")} / ${room.name.toUpperCase()}`,
       );
       setText("[data-spatial-announcement]", `${room.name}. ${room.description}`);
-      moveTo(vector(room.position), vector(room.target), entry);
+      const position = vector(room.position);
+      const target = vector(room.target);
+      if (wantsExplore && !reduce()) {
+        const safe = safeStart(position, world.collisions);
+        target.x += safe.x - position.x;
+        target.z += safe.z - position.z;
+        position.set(safe.x, position.y, safe.z);
+      }
+      moveTo(position, target, entry);
     } else moveTo(new THREE.Vector3(22, 18, 28), new THREE.Vector3(0, 0, 1));
+    if (id && wantsExplore) setExploring(true, false);
     document.querySelector<HTMLDetailsElement>(".spatial-object-list")?.removeAttribute("open");
     if (push) {
-      if (id)
+      if (exploring) canvas!.focus({ preventScroll: true });
+      else if (id)
         document.querySelector<HTMLElement>("[data-room-title]")?.focus({ preventScroll: true });
       else
         document.querySelector<HTMLElement>("[data-enter-house]")?.focus({ preventScroll: true });
@@ -478,8 +500,30 @@ export async function startHouse() {
     }
     return "";
   }
+  function pinchDistance() {
+    const [a, b] = touches.values();
+    return a && b ? Math.hypot(a.x - b.x, a.y - b.y) : 0;
+  }
+  function beginDrag(event: Pick<PointerEvent, "clientX" | "clientY">) {
+    dragging = true;
+    dragStart = { x: event.clientX, y: event.clientY };
+    dragLook = exploring ? { x: yaw, y: pitch } : { x: wantedLook.x, y: wantedLook.y };
+  }
   canvas.addEventListener("pointermove", (event) => {
     if (!currentRoom || focused) return;
+    if (event.pointerType === "touch" && !touches.has(event.pointerId)) return;
+    if (touches.has(event.pointerId)) {
+      touches.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      if (pinch) {
+        zoomTarget = THREE.MathUtils.clamp(
+          (pinchDistance() / pinch.distance) * pinch.zoom,
+          0.75,
+          1.8,
+        );
+        dirty = true;
+        return;
+      }
+    }
     const rect = canvas.getBoundingClientRect();
     if (eye) {
       eye.style.left = `${event.clientX}px`;
@@ -494,7 +538,6 @@ export async function startHouse() {
       if (Math.abs(dx) + Math.abs(dy) > 5) dragMoved = true;
       yaw = dragLook.x - dx * 0.006;
       pitch = THREE.MathUtils.clamp(dragLook.y + dy * 0.004, -0.65, 0.65);
-      updateWalkTarget();
     } else if (event.pointerType === "touch") {
       if (!dragging) return;
       const dx = (event.clientX - dragStart.x) / rect.width,
@@ -512,19 +555,34 @@ export async function startHouse() {
     dirty = true;
   });
   canvas.addEventListener("pointerdown", (event) => {
-    dragging = true;
+    if (!currentRoom || focused || (event.pointerType === "mouse" && event.button !== 0)) return;
+    if (event.pointerType === "touch") {
+      if (touches.size >= 2) return;
+      touches.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      canvas.setPointerCapture(event.pointerId);
+      if (touches.size === 2) {
+        dragging = false;
+        dragMoved = true;
+        pinch = { distance: Math.max(1, pinchDistance()), zoom: zoomTarget };
+        return;
+      }
+    } else if (exploring) canvas.setPointerCapture(event.pointerId);
     dragMoved = false;
-    dragStart = { x: event.clientX, y: event.clientY };
-    dragLook = exploring ? { x: yaw, y: pitch } : { x: wantedLook.x, y: wantedLook.y };
+    beginDrag(event);
     if (exploring) canvas.focus({ preventScroll: true });
-    if (event.pointerType === "touch" || exploring) canvas.setPointerCapture(event.pointerId);
   });
-  canvas.addEventListener("pointerup", () => {
+  function endPointer(event: PointerEvent) {
+    if (event.pointerType === "touch" && !touches.delete(event.pointerId)) return;
     dragging = false;
-  });
-  canvas.addEventListener("pointercancel", () => {
-    dragging = false;
-  });
+    if (pinch) {
+      pinch = null;
+      const remaining = touches.values().next().value;
+      if (remaining) beginDrag({ clientX: remaining.x, clientY: remaining.y });
+    }
+  }
+  canvas.addEventListener("pointerup", endPointer);
+  canvas.addEventListener("pointercancel", endPointer);
+  canvas.addEventListener("lostpointercapture", endPointer);
   canvas.addEventListener("pointerleave", () => {
     host.dataset.eye = "hidden";
     if (!touch && !exploring) {
@@ -533,7 +591,7 @@ export async function startHouse() {
     }
   });
   canvas.addEventListener("click", (event) => {
-    if (dragMoved) return;
+    if (dragMoved || pinch) return;
     const id = pickedObject(event);
     if (id) inspect(id, canvas);
   });
@@ -552,13 +610,21 @@ export async function startHouse() {
   });
   function updateWalkTarget() {
     currentTarget.set(
-      currentPosition.x + Math.sin(yaw) * Math.cos(pitch),
-      currentPosition.y + Math.sin(pitch),
-      currentPosition.z - Math.cos(yaw) * Math.cos(pitch),
+      currentPosition.x + Math.sin(viewYaw) * Math.cos(viewPitch),
+      currentPosition.y + Math.sin(viewPitch),
+      currentPosition.z - Math.cos(viewYaw) * Math.cos(viewPitch),
     );
     const directions = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
     setText("[data-compass]", directions[((Math.round(yaw / (Math.PI / 4)) % 8) + 8) % 8]!);
     dirty = true;
+  }
+  function matchRoomCamera() {
+    const direction = currentTarget.clone().sub(currentPosition).normalize();
+    yaw = viewYaw = Math.atan2(direction.x, -direction.z);
+    pitch = viewPitch = Math.asin(THREE.MathUtils.clamp(direction.y, -1, 1));
+    const safe = safeStart(currentPosition, world.collisions);
+    currentPosition.set(safe.x, currentPosition.y, safe.z);
+    updateWalkTarget();
   }
   function setExploring(active: boolean, returnToRoom = true) {
     const wasExploring = exploring;
@@ -570,7 +636,7 @@ export async function startHouse() {
       "[data-explore-help]",
       exploring
         ? touch
-          ? "Left thumb to walk · drag the room to look"
+          ? "Joystick to walk · drag to look · pinch to zoom"
           : "WASD walk · arrows turn · drag to look · Esc stop"
         : "Choose a room, or make your own way.",
     );
@@ -592,22 +658,11 @@ export async function startHouse() {
           : "At the garden gate",
     );
     if (exploring) {
-      if (transition) {
-        currentPosition.copy(transition.to);
-        currentTarget.copy(transition.toTarget);
-      }
-      transition = null;
-      const direction = currentTarget.clone().sub(currentPosition).normalize();
-      yaw = Math.atan2(direction.x, -direction.z);
-      pitch = -0.08;
-      const safe = safeStart(currentPosition, world.collisions);
-      currentPosition.set(safe.x, 1.85, safe.z);
+      if (!transition) matchRoomCamera();
       wantedLook.set(0, 0);
       look.set(0, 0);
-      updateWalkTarget();
-      world.roof.visible = false;
       document.querySelector<HTMLDetailsElement>(".spatial-object-list")?.removeAttribute("open");
-      canvas!.focus({ preventScroll: true });
+      if (returnToRoom) canvas!.focus({ preventScroll: true });
       setText(
         "[data-spatial-announcement]",
         "Free exploration. Use W A S D to walk, arrow keys to turn, or the touch joystick. Escape returns to room view.",
@@ -618,7 +673,10 @@ export async function startHouse() {
     }
     dirty = true;
   }
-  exploreToggle?.addEventListener("click", () => setExploring(!exploring));
+  exploreToggle?.addEventListener("click", () => {
+    wantsExplore = !exploring;
+    setExploring(wantsExplore);
+  });
   resetButton?.addEventListener("click", () => navigate("main-room"));
   const movementKeys = [
     "w",
@@ -636,6 +694,7 @@ export async function startHouse() {
     if (!exploring || dialog.open || reduce()) return;
     if (event.key === "Escape") {
       event.preventDefault();
+      wantsExplore = false;
       setExploring(false);
       return;
     }
@@ -737,7 +796,10 @@ export async function startHouse() {
         if (world.roof.visible && t >= 0.35) renderer.shadowMap.needsUpdate = true;
         world.roof.visible = t < 0.35;
       }
-      if (t === 1) transition = null;
+      if (t === 1) {
+        transition = null;
+        if (exploring && !focused && !explorationReturn) matchRoomCamera();
+      }
       dirty = true;
     }
     if (exploring && !focused && !transition && !reduce()) {
@@ -748,12 +810,15 @@ export async function startHouse() {
         Number(held.has("arrowleft") || held.has("q")) +
         turn;
       const vertical = Number(held.has("arrowup")) - Number(held.has("arrowdown"));
+      const inputLength = Math.max(1, Math.hypot(side, forward));
+      const blend = 1 - Math.exp(-24 * dt);
+      walkSpeed.x = THREE.MathUtils.lerp(walkSpeed.x, side / inputLength, blend);
+      walkSpeed.y = THREE.MathUtils.lerp(walkSpeed.y, forward / inputLength, blend);
+      side = Math.abs(walkSpeed.x) > 0.005 ? walkSpeed.x : 0;
+      forward = Math.abs(walkSpeed.y) > 0.005 ? walkSpeed.y : 0;
       if (side || forward || rotation || vertical) {
         yaw += rotation * dt * 1.25;
         pitch = THREE.MathUtils.clamp(pitch + vertical * dt * 0.7, -0.65, 0.65);
-        const length = Math.max(1, Math.hypot(side, forward));
-        side /= length;
-        forward /= length;
         const next = walk(
           currentPosition,
           (Math.cos(yaw) * side + Math.sin(yaw) * forward) * dt * 2.5,
@@ -764,6 +829,20 @@ export async function startHouse() {
         currentPosition.z = next.z;
         updateWalkTarget();
       }
+    }
+    if (exploring && !focused && !transition && !reduce()) {
+      const blend = 1 - Math.exp(-18 * dt);
+      if (Math.abs(yaw - viewYaw) + Math.abs(pitch - viewPitch) > 0.0001) {
+        viewYaw = THREE.MathUtils.lerp(viewYaw, yaw, blend);
+        viewPitch = THREE.MathUtils.lerp(viewPitch, pitch, blend);
+        updateWalkTarget();
+      }
+    }
+    const nextZoom = focused ? 1 : zoomTarget;
+    if (Math.abs(camera.zoom - nextZoom) > 0.0001) {
+      camera.zoom = reduce() ? nextZoom : THREE.MathUtils.damp(camera.zoom, nextZoom, 20, dt);
+      camera.updateProjectionMatrix();
+      dirty = true;
     }
     const targetGate = currentRoom ? -Math.PI * 0.52 : 0;
     if (Math.abs(gateAngle - targetGate) > 0.005) {
