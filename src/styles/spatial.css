@@ -1428,10 +1428,6 @@ html[data-motion="off"] .spatial-stage {
   width: 235px;
   padding: 12px 18px;
 }
-.spatial-home[data-exploring="true"] .spatial-room-caption > p,
-.spatial-home[data-exploring="true"] .spatial-room-caption > h2 {
-  display: none;
-}
 .spatial-home[data-exploring="true"] .spatial-object-list {
   margin: 0;
   padding: 0;
